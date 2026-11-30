@@ -2,14 +2,20 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
+#include <jpeglib.h>
 
 #define PI 3.14159265358979323846
-#define POINT_RADIUS 2          
-#define MAX_IMG_DIM 1000        
+#define POINT_RADIUS 2
+#define MAX_IMG_DIM 1000
+#define MAX_FIELDS 16
+#define JPEG_QUALITY 90
+
+#define OUT_DIR "../../data/csv_images/"
 
 typedef struct {
-    double angle;   
-    double range;   
+    double angle;
+    double range;
     double value;
     int valid;
 } Measurement;
@@ -25,32 +31,136 @@ typedef struct {
 
 static Measurement *data = NULL;
 static size_t count = 0;
+static size_t skipped = 0;
 
 static double min_range, max_range;
 static double min_value, max_value;
+
+static char *trim(char *s)
+{
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '\0') return s;
+    char *end = s + strlen(s) - 1;
+    while (end > s && isspace((unsigned char)*end)) *end-- = '\0';
+    return s;
+}
+
+static int split_csv(char *buf, char *fields[], int max_fields)
+{
+    int n = 0;
+    int in_quotes = 0;
+    char *p = buf;
+    char *start = buf;
+
+    while (*p) {
+        if (*p == '"') {
+            in_quotes = !in_quotes;
+            p++;
+            continue;
+        }
+        if (*p == ',' && !in_quotes) {
+            *p = '\0';
+            if (n < max_fields) fields[n++] = start;
+            start = p + 1;
+        }
+        p++;
+    }
+    if (n < max_fields) fields[n++] = start;
+    return n;
+}
+
+static int parse_double(const char *s, double *out)
+{
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (end == s) return 0;
+    while (*end && isspace((unsigned char)*end)) end++;
+    if (*end != '\0') return 0;
+    *out = v;
+    return 1;
+}
 
 static int load_csv(const char *filename)
 {
     FILE *file = fopen(filename, "r");
     if (!file) { perror("Cannot open CSV"); return 0; }
 
-    char line[512];
-    double angle, range, value;
-    int track, sample;
+    char line[1024];
+    char buf[1024];
+    char *fields[MAX_FIELDS];
+    int line_no = 0;
+    int ok = 0;
+    int bad_printed = 0;
 
     while (fgets(line, sizeof(line), file)) {
-        if (sscanf(line, "%d,%lf,%d,%lf,%lf",
-                   &track, &angle, &sample, &range, &value) != 5)
+        line_no++;
+
+        size_t L = strlen(line);
+        while (L > 0 && (line[L-1] == '\n' || line[L-1] == '\r')) line[--L] = '\0';
+
+        char *t = trim(line);
+        if (*t == '\0') continue;
+        if (*t == '#')  continue;
+
+        strncpy(buf, t, sizeof(buf) - 1);
+        buf[sizeof(buf) - 1] = '\0';
+
+        int nf = split_csv(buf, fields, MAX_FIELDS);
+        for (int i = 0; i < nf; i++) fields[i] = trim(fields[i]);
+
+        double nums[MAX_FIELDS];
+        int    num_idx[MAX_FIELDS];
+        int    n_nums = 0;
+
+        for (int i = 0; i < nf; i++) {
+            double v;
+            if (parse_double(fields[i], &v)) {
+                nums[i] = v;
+                num_idx[n_nums++] = i;
+            }
+        }
+
+        if (count == 0 && n_nums == 0) continue;  /* заголовок */
+
+        if (n_nums < 3) {
+            if (bad_printed < 5) {
+                fprintf(stderr, "  line %d: only %d numeric fields: %s\n",
+                        line_no, n_nums, t);
+                bad_printed++;
+            }
+            skipped++;
             continue;
+        }
+
+        double angle = nums[num_idx[0]];
+        double range = nums[num_idx[n_nums - 2]];
+        double value = nums[num_idx[n_nums - 1]];
+
+        if (range < 0) {
+            if (nums[num_idx[n_nums - 2]] >= 0) {
+                angle = nums[num_idx[0]];
+                range = nums[num_idx[n_nums - 2]];
+                value = nums[num_idx[n_nums - 1]];
+            }
+        }
+
+        if (!isfinite(range) || !isfinite(value) || !isfinite(angle)) {
+            skipped++;
+            continue;
+        }
 
         Measurement *tmp = realloc(data, (count + 1) * sizeof(Measurement));
-        if (!tmp) { fprintf(stderr, "Out of memory\n"); fclose(file); return 0; }
+        if (!tmp) {
+            fprintf(stderr, "Out of memory at line %d\n", line_no);
+            fclose(file);
+            return 0;
+        }
         data = tmp;
 
         data[count].angle = angle;
         data[count].range = range;
         data[count].value = value;
-        data[count].valid   = 1;
+        data[count].valid = 1;
 
         if (count == 0) {
             min_range = max_range = range;
@@ -62,17 +172,13 @@ static int load_csv(const char *filename)
             if (value > max_value) max_value = value;
         }
         count++;
+        ok = 1;
     }
     fclose(file);
-    return count > 0;
-}
 
-static void polar_to_xy(double angle_deg, double range,
-                        double *out_x, double *out_y)
-{
-    double a = angle_deg * PI / 180.0;
-    *out_x = range * sin(a);
-    *out_y = range * cos(a);
+    if (skipped > 0)
+        fprintf(stderr, "Skipped %zu malformed lines\n", skipped);
+    return ok;
 }
 
 static Pixel value_to_color(double value)
@@ -121,54 +227,43 @@ static void draw_point(Image *im, int x, int y, Pixel c)
                 set_pixel(im, x + dx, y + dy, c);
 }
 
-static void build_cartesian(Image *im)
+static void build_unwrapped(Image *im)
 {
-    double xmin =  1e30, xmax = -1e30;
-    double ymin =  1e30, ymax = -1e30;
+    double amin =  1e30, amax = -1e30;
+    double rmin =  1e30, rmax = -1e30;
 
     for (size_t i = 0; i < count; i++) {
         if (!data[i].valid) continue;
-        double x, y;
-        polar_to_xy(data[i].angle, data[i].range, &x, &y);
-        if (x < xmin) xmin = x;
-        if (x > xmax) xmax = x;
-        if (y < ymin) ymin = y;
-        if (y > ymax) ymax = y;
+        if (data[i].angle < amin) amin = data[i].angle;
+        if (data[i].angle > amax) amax = data[i].angle;
+        if (data[i].range < rmin) rmin = data[i].range;
+        if (data[i].range > rmax) rmax = data[i].range;
     }
 
-    double span_x = xmax - xmin;
-    double span_y = ymax - ymin;
-    if (span_x <= 0) span_x = 1;
-    if (span_y <= 0) span_y = 1;
+    double span_a = amax - amin;
+    double span_r = rmax - rmin;
+    if (span_a <= 0) span_a = 1;
+    if (span_r <= 0) span_r = 1;
 
-    printf("Ground extent: X = %.2f .. %.2f  (span %.2f)\n", xmin, xmax, span_x);
-    printf("               Y = %.2f .. %.2f  (span %.2f)\n", ymin, ymax, span_y);
+    printf("Unwrap: angle = %.2f .. %.2f  (span %.2f)\n", amin, amax, span_a);
+    printf("        range = %.2f .. %.2f  (span %.2f)\n", rmin, rmax, span_r);
 
-    double aspect = span_x / span_y;
-    int W, H;
-    if (aspect >= 1.0) {
-        W = MAX_IMG_DIM;
-        H = (int)(MAX_IMG_DIM / aspect);
-        if (H < 1) H = 1;
-    } else {
-        H = MAX_IMG_DIM;
-        W = (int)(MAX_IMG_DIM * aspect);
-        if (W < 1) W = 1;
-    }
-    fprintf(stderr, "Image: %dx%d\n", W, H);
+    int W = MAX_IMG_DIM;
+    int H = (int)(MAX_IMG_DIM * (span_r / span_a));
+    if (H < 1) H = 1;
+    if (H > MAX_IMG_DIM) H = MAX_IMG_DIM;
 
+    fprintf(stderr, "Image: %dx%d (unwrapped: angle -> X, range -> Y)\n", W, H);
     image_init(im, W, H);
 
-    double scale_x = (W - 1) / span_x;
-    double scale_y = (H - 1) / span_y;
+    double scale_x = (W - 1) / span_a;
+    double scale_y = (H - 1) / span_r;
 
     for (size_t i = 0; i < count; i++) {
         if (!data[i].valid) continue;
-        double x, y;
-        polar_to_xy(data[i].angle, data[i].range, &x, &y);
 
-        int px = (int)round((x - xmin) * scale_x);
-        int py = (int)round((ymax - y) * scale_y);
+        int px = (int)round((data[i].angle - amin) * scale_x);
+        int py = (int)round((rmax - data[i].range) * scale_y);
 
         Pixel c = value_to_color(data[i].value);
         draw_point(im, px, py, c);
@@ -178,7 +273,7 @@ static void build_cartesian(Image *im)
 static int save_ppm(const char *filename, const Image *im)
 {
     FILE *f = fopen(filename, "w");
-    if (!f) { perror("Cannot save image"); return 0; }
+    if (!f) { perror("Cannot save PPM"); return 0; }
 
     fprintf(f, "P3\n%d %d\n255\n", im->w, im->h);
     for (int y = 0; y < im->h; y++) {
@@ -192,10 +287,64 @@ static int save_ppm(const char *filename, const Image *im)
     return 1;
 }
 
+static int save_jpeg(const char *filename, const Image *im)
+{
+    FILE *f = fopen(filename, "wb");
+    if (!f) { perror("Cannot save JPEG"); return 0; }
+
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+    jpeg_stdio_dest(&cinfo, f);
+
+    cinfo.image_width      = im->w;
+    cinfo.image_height     = im->h;
+    cinfo.input_components = 3;  
+    cinfo.in_color_space   = JCS_RGB;
+
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, JPEG_QUALITY, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row = (JSAMPROW)&im->data[(size_t)cinfo.next_scanline * im->w];
+        jpeg_write_scanlines(&cinfo, &row, 1);
+    }
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+    fclose(f);
+    return 1;
+}
+
+static void next_output_name(const char *dir, const char *ext,
+                             char *out, size_t out_size)
+{
+    for (int i = 1; i < 100000; i++) {
+        snprintf(out, out_size, "%simage_%d.%s", dir, i, ext);
+        FILE *f = fopen(out, "r");
+        if (!f) return;       
+        fclose(f);
+    }
+    snprintf(out, out_size, "%simage_overflow.%s", dir, ext);
+}
+
 int main(int argc, char **argv)
 {
-    const char *in  = (argc > 1) ? argv[1] : "../data/radar.csv";
-    const char *out = (argc > 2) ? argv[2] : "../data/radar_cartesian.ppm";
+    const char *in = (argc > 1) ? argv[1] : "../data/radar.csv";
+
+    int use_jpeg = 1;
+
+    char out[512];
+    if (argc > 2) {
+        snprintf(out, sizeof(out), "%s", argv[2]);
+        const char *dot = strrchr(out, '.');
+        if (dot && strcasecmp(dot, ".ppm") == 0) use_jpeg = 0;
+    } else {
+        next_output_name(OUT_DIR, use_jpeg ? "jpg" : "ppm", out, sizeof(out));
+    }
 
     if (!load_csv(in)) {
         fprintf(stderr, "No valid measurements in %s\n", in);
@@ -203,14 +352,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    printf("Loaded %zu measurements from %s\n", count, in);
-    printf("Range: %.2f .. %.2f\n", min_range, max_range);
-    printf("Value: %.2f .. %.2f\n", min_value, max_value);
-
     Image im;
-    build_cartesian(&im);
+    build_unwrapped(&im);
 
-    if (!save_ppm(out, &im)) {
+    int ok = use_jpeg ? save_jpeg(out, &im) : save_ppm(out, &im);
+    if (!ok) {
         free(im.data); free(data);
         return 1;
     }
