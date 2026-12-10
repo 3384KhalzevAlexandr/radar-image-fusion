@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <time.h>
 
 #define SERVER_IP   "127.0.0.1"
 #define SERVER_PORT 5000
@@ -83,6 +84,8 @@ static int send_csv(int sock, const struct sockaddr_in *server, const char *path
 
     qsort(rows, count, sizeof(CsvRow), cmp_rows);
 
+    const struct timespec interval = { 0, 200000000L }; 
+
     size_t i = 0;
     int sent = 0;
 
@@ -119,6 +122,10 @@ static int send_csv(int sock, const struct sockaddr_in *server, const char *path
         sent++;
 
         i = j_end;
+
+        if (i < count) {
+            nanosleep(&interval, NULL);
+        }
     }
 
     free(rows);
